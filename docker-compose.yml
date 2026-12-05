@@ -1,0 +1,74 @@
+# One command: docker compose up --build
+x-backend: &backend
+  build:
+    context: ./backend
+    target: runtime
+  image: webhook-backend
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+  environment: &backend-env
+    DATABASE_URL: postgres://postgres:postgres@postgres:5432/webhooks
+    MAX_ATTEMPTS: "5"          # attempts per retry budget
+    LEASE_MS: "10000"          # lease; renewed by heartbeat every LEASE_MS/3 while a worker is alive
+    BACKOFF_BASE_MS: "1000"    # 1s, 2s, 4s, 8s ... capped by BACKOFF_MAX_MS (±20% jitter)
+    BACKOFF_MAX_MS: "30000"
+    WORKER_CONCURRENCY: "2"    # events in parallel per worker process
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: webhooks
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d webhooks"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    <<: *backend
+    command: ["node", "dist/main.js"]
+    ports: ["3000:3000"]
+    environment:
+      <<: *backend-env
+      PORT: "3000"
+
+  worker-1:
+    <<: *backend
+    command: ["node", "dist/worker.js"]
+    environment: { <<: *backend-env, WORKER_ID: worker-1 }
+  worker-2:
+    <<: *backend
+    command: ["node", "dist/worker.js"]
+    environment: { <<: *backend-env, WORKER_ID: worker-2 }
+  worker-3:
+    <<: *backend
+    command: ["node", "dist/worker.js"]
+    environment: { <<: *backend-env, WORKER_ID: worker-3 }
+
+  web:
+    build:
+      context: ./frontend
+      args: { BACKEND_URL: "http://api:3000" }
+    ports: ["3001:3001"]
+    depends_on: [api]
+
+  # docker compose --profile test run --rm tests
+  tests:
+    profiles: ["test"]
+    build:
+      context: ./backend
+      target: build
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      TEST_DATABASE_URL: postgres://postgres:postgres@postgres:5432/webhooks_test
+    entrypoint: ["sh", "-c", "PGPASSWORD=postgres node -e \"const {Client}=require('pg');(async()=>{const c=new Client({connectionString:'postgres://postgres:postgres@postgres:5432/postgres'});await c.connect();await c.query('CREATE DATABASE webhooks_test').catch(()=>{});await c.end()})()\" && npx jest --runInBand --forceExit"]
+
+volumes:
+  pgdata:

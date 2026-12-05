@@ -2,6 +2,16 @@ import { Inject, Injectable } from '@nestjs/common';
 import { Pool, PoolClient } from 'pg';
 import { AppConfig, CONFIG, PG_POOL } from '../config';
 
+export interface ClaimedEvent {
+  eventId: string;
+  orderId: string;
+  /** Global, monotonically increasing attempt number (also the fencing token). */
+  attempt: number;
+  /** 1-based position inside the current retry budget. */
+  attemptInBudget: number;
+  payload: any;
+}
+
 @Injectable()
 export class EventsRepository {
   constructor(
@@ -9,7 +19,7 @@ export class EventsRepository {
     @Inject(CONFIG) private readonly cfg: AppConfig,
   ) {}
 
-  protected async tx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
+  private async tx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
     const c = await this.pool.connect();
     try {
       await c.query('BEGIN');
@@ -42,6 +52,91 @@ export class EventsRepository {
       [body.eventId, body.type, JSON.stringify(body)],
     );
     return { inserted: rows[0].inserted, status: rows[0].status };
+  }
+
+  // ───────────────────────── worker side ─────────────────────────
+
+  /**
+   * Claim one runnable pending event. FOR UPDATE SKIP LOCKED guarantees that
+   * concurrent workers never claim the same row.
+   */
+  async claim(workerId: string): Promise<ClaimedEvent | null> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT event_id
+           FROM events
+          WHERE status = 'pending' AND next_run_at <= now()
+          ORDER BY next_run_at ASC
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED`,
+      );
+      if (rows.length === 0) return null;
+      const e = rows[0];
+
+      const upd = await c.query(
+        `UPDATE events
+            SET status = 'processing',
+                attempts = attempts + 1,
+                locked_by = $2,
+                lease_expires_at = now() + ($3::int * interval '1 millisecond'),
+                updated_at = now()
+          WHERE event_id = $1
+      RETURNING attempts, attempt_base, payload`,
+        [e.event_id, workerId, this.cfg.leaseMs],
+      );
+      const u = upd.rows[0];
+      await c.query(
+        `INSERT INTO event_attempts (event_id, attempt_number, worker_id) VALUES ($1, $2, $3)`,
+        [e.event_id, u.attempts, workerId],
+      );
+      return {
+        eventId: e.event_id,
+        orderId: String(u.payload?.data?.orderId),
+        attempt: u.attempts,
+        attemptInBudget: u.attempts - u.attempt_base,
+        payload: u.payload,
+      };
+    });
+  }
+
+  /** Extend the lease. Returns false if this worker no longer owns the event (lease lost). */
+  async heartbeat(claim: ClaimedEvent, workerId: string): Promise<boolean> {
+    const r = await this.pool.query(
+      `UPDATE events
+          SET lease_expires_at = now() + ($4::int * interval '1 millisecond')
+        WHERE event_id = $1 AND status = 'processing' AND locked_by = $2 AND attempts = $3`,
+      [claim.eventId, workerId, claim.attempt, this.cfg.leaseMs],
+    );
+    return r.rowCount === 1;
+  }
+
+  /**
+   * Finish successfully. The ownership check (fencing on attempt number), the business
+   * write (processed_orders) and the state change happen in ONE transaction.
+   */
+  async complete(claim: ClaimedEvent, workerId: string): Promise<boolean> {
+    return this.tx(async (c) => {
+      const upd = await c.query(
+        `UPDATE events
+            SET status = 'succeeded', locked_by = NULL, lease_expires_at = NULL,
+                last_error = NULL, completed_at = now(), updated_at = now()
+          WHERE event_id = $1 AND status = 'processing' AND locked_by = $2 AND attempts = $3`,
+        [claim.eventId, workerId, claim.attempt],
+      );
+      if (upd.rowCount !== 1) return false;
+
+      await c.query(
+        `INSERT INTO processed_orders (order_id, event_id) VALUES ($1, $2)
+         ON CONFLICT (event_id) DO NOTHING`,
+        [claim.orderId, claim.eventId],
+      );
+      await c.query(
+        `UPDATE event_attempts SET result = 'succeeded', finished_at = now()
+          WHERE event_id = $1 AND attempt_number = $2 AND result = 'running'`,
+        [claim.eventId, claim.attempt],
+      );
+      return true;
+    });
   }
 
   // ───────────────────────── read side ─────────────────────────

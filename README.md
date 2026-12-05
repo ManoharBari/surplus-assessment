@@ -1,85 +1,193 @@
 # Reliable Webhook Processor
 
-A fault-tolerant webhook ingestion and processing service built with NestJS (API + background workers), Next.js (operations dashboard), and PostgreSQL, written end-to-end in TypeScript.
+A small service that receives webhooks and processes them **exactly once**, even when the sender retries, a job fails halfway, or a worker gets killed in the middle of the work.
+
+Built with **NestJS** (API and workers), **Next.js** (ops dashboard) and **PostgreSQL**, all in TypeScript.
+
+## Why this exists
+
+Webhooks are unreliable by nature. In practice you have to expect that:
+
+- the same event is delivered more than once, sometimes at the same instant
+- processing fails temporarily (a downstream service is down)
+- a worker crashes at the worst possible moment, for example right after doing the work but before recording that it was done
+
+The goal is that the system stays correct and recoverable through all of that. The proof is one table, `processed_orders`, which must never contain more than one row per event.
+
+## Quick start
+
+You only need Docker.
 
 ```bash
-docker compose up --build        # starts postgres, api, worker-1..3, and web
-# API: http://localhost:3000     Ops dashboard: http://localhost:3001
-./scripts/demo.sh all            # runs all scenarios (or: duplicate|flaky|permanent|retry|parallel|crash|burst)
-docker compose --profile test run --rm tests   # runs the integration suite against Postgres
+docker compose up --build
 ```
 
-To run the test suite outside Docker against a local Postgres instance:
-`cd backend && npm ci && TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/webhooks_test npm test`
-
-Endpoints: `POST /webhooks` · `GET /events` · `GET /events/:id` · `POST /events/:id/retry` · `GET /stats` · `GET /health`.
-
-## Architecture
-
-```
-sender ──POST /webhooks──▶ api ──INSERT … ON CONFLICT──▶ events (Postgres)
-                                                          ▲   │
-        worker-1 / worker-2 / worker-3  ── claim (SKIP LOCKED) ┘   │
-              │  heartbeat extends lease while active              │
-              └─ complete: single tx = fence check + processed_orders insert + state update
-```
-
-**PostgreSQL acts as both the durable queue and the system of record.** The `events` table tracks the lifecycle (`pending → processing → succeeded | failed`) alongside `attempts`, `attempt_base`, `next_run_at`, `locked_by`, and `lease_expires_at`. `processed_orders` (keyed by `event_id`) stores the business outcome, and `event_attempts` keeps an append-only history of every execution attempt.
-
-* **Ingest**: A single `INSERT … ON CONFLICT (event_id) DO UPDATE` increments `delivery_count` and, when the incoming payload differs from the stored one, increments `conflicting_deliveries`. The `event_id` primary key serializes concurrent deliveries so the original payload is never overwritten. Returns `202` once committed.
-* **Claim**: Workers pick up either a due `pending` row (`next_run_at <= now()`) or a `processing` row whose `lease_expires_at < now()` using `SELECT … FOR UPDATE SKIP LOCKED LIMIT 1`. In the same transaction, the worker increments `attempts`, assigns `locked_by` and `lease_expires_at`, and inserts a `running` row into `event_attempts`. If the claimed row had an expired lease, the dangling `running` attempt is marked `abandoned`, and if the retry budget was already exhausted, the event transitions directly to `failed`.
-* **Heartbeat**: While processing an event, the worker renews `lease_expires_at` every `HEARTBEAT_MS` (default `LEASE_MS / 3`). If the conditional update matches zero rows, the worker aborts its `AbortController` because another worker has taken over.
-* **Complete**: In one transaction, the worker updates `events` to `succeeded` **only if** `status = 'processing' AND locked_by = $workerId AND attempts = $attempt` (using `attempts` as a fencing token). Only if that row is updated does it insert into `processed_orders` (`ON CONFLICT (event_id) DO NOTHING`) and mark the `event_attempts` row `succeeded`.
-* **Fail**: Uses the same fencing predicate. Depending on whether the error is permanent (`PermanentError`) or `attempts - attempt_base >= maxAttempts`, the event either becomes `failed` or returns to `pending` with `next_run_at = now() + backoffMs` (exponential backoff with ±20% jitter, capped at `BACKOFF_MAX_MS`).
-* **Manual retry**: `POST /events/:id/retry` moves a `failed` event back to `pending` by setting `attempt_base = attempts` and `next_run_at = now()`, granting a fresh retry budget without resetting the monotonic `attempts` counter.
-* All lease expirations and retry schedules rely on PostgreSQL's `now()`, avoiding drift across worker clocks.
-
-## Libraries
-
-| Choice | Rationale |
+| Service | URL |
 |---|---|
-| `pg` (raw SQL) | Concurrency safety depends on exact SQL semantics (`FOR UPDATE SKIP LOCKED`, fenced `UPDATE`s, `xmax = 0`). Writing SQL directly keeps those invariants explicit and reviewable. |
-| `zod` | Concise runtime schema validation at the HTTP boundary (`eventId`, `type`, `data.orderId`). |
-| NestJS | Shares `DatabaseModule` and configuration across the HTTP API and headless worker context (`createApplicationContext`), with clean shutdown hooks. |
-| `jest` + `supertest` | Integration tests run against real PostgreSQL rather than mocks, which cannot validate row locking or transaction isolation. |
-| Postgres over Redis/BullMQ | Keeping the queue and `processed_orders` in one database lets state transition, fencing, and the business write commit atomically in a single transaction—no outbox or dual-write reconciliation needed. |
+| API | http://localhost:3000 |
+| Ops dashboard | http://localhost:3001 |
+| Postgres | localhost:5432 |
 
-## Correctness guarantees (and why)
+This starts Postgres, the API, three worker containers (`worker-1`, `worker-2`, `worker-3`) and the dashboard. No other setup is needed.
 
-1. **Durability before acknowledgement**: `POST /webhooks` awaits the `INSERT … ON CONFLICT` commit before returning `202 Accepted`.
-2. **At-most-once business record per `eventId`**: `processed_orders.event_id` is a `PRIMARY KEY`, and the insert only executes inside the fenced `complete` transaction. Verified in `concurrency.spec.ts` with 50 simultaneous deliveries and 6 racing workers.
-3. **Exclusive active ownership**: `FOR UPDATE SKIP LOCKED` prevents two workers from claiming the same row simultaneously, and heartbeats preserve ownership for slow jobs (`slow:N` exceeding `LEASE_MS`). Verified in `concurrency.spec.ts` (6 workers × 100 events, plus slow-event lease retention).
-4. **Crash safety before or after business work**: Because the state update and `processed_orders` insert share one transaction, a crash cannot leave a committed order with an incomplete event. Even if a row already existed in `processed_orders`, `ON CONFLICT DO NOTHING` prevents duplicate-key failures during recovery (`recovery.spec.ts`).
-5. **Fencing against stalled ("zombie") workers**: A worker that stalls past `LEASE_MS` and wakes up later fails the `locked_by` + `attempts` check in `complete`/`fail`, so its write is a no-op (`recovery.spec.ts`).
-6. **No permanently stuck `processing` rows**: Expired leases are reclaimed by active workers, and if the crashed attempt was the final one in the budget, the event is finalized as `failed` (`recovery.spec.ts`).
-7. **Deterministic simulation edge cases**: `fail_then_succeed:N` evaluates against the monotonic `attempts` counter, `slow:N` chunks `setTimeout` in 1-hour increments to avoid 32-bit timer overflow, and malformed `simulate` directives fail immediately without wasting retries (`retries.spec.ts`).
+Send an event:
+
+```bash
+curl -X POST localhost:3000/webhooks \
+  -H 'content-type: application/json' \
+  -d '{"eventId":"evt_123","type":"order.created","data":{"orderId":"ORD-1001","customerId":"CUS-42"}}'
+```
+
+Run the tests:
+
+```bash
+docker compose --profile test run --rm tests
+
+# or without Docker, against a local Postgres:
+cd backend && npm ci && TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/webhooks_test npm test
+```
+
+## Try the failure scenarios
+
+`./scripts/demo.sh <scenario>` reproduces each case and prints the database evidence. Use `all` to run everything.
+
+| Scenario | What it does | What you should see |
+|---|---|---|
+| `duplicate` | Sends the same `eventId` 30 times at once, plus one with a different payload | 1 event, `delivery_count = 31`, **1 row** in `processed_orders`, first payload kept |
+| `flaky` | `fail_then_succeed:2` | Attempts 1 and 2 fail, attempt 3 succeeds, 1 row |
+| `permanent` | `always_fail` | Retries with backoff, then the event is marked `failed` after the last attempt. No more retries, 0 rows |
+| `retry` | Manual retry of the failed event | Attempt numbers continue (6, 7, ...) with a fresh retry budget |
+| `parallel` | 8 events of `slow:6` | Start times overlap across different workers |
+| `crash` | 4 events of `slow:25`, then `docker kill` on the busiest worker | The killed worker's attempts show `abandoned`, another worker finishes them, still 1 row per event |
+| `burst` | 500 mixed events at once | API stays responsive, every event reaches a final state |
+
+The dashboard shows the same story live: state, attempts, which worker has the event, and the full attempt history.
+
+## How it works
+
+```
+sender --POST /webhooks--> API --INSERT ... ON CONFLICT--> events (Postgres)
+                                                              ^    |
+       worker-1 / worker-2 / worker-3 --claim (SKIP LOCKED)---+    |
+             |  renews its lease while working                     |
+             +-- complete: ONE transaction =                       |
+                 ownership check + processed_orders row + state change
+```
+
+**Postgres is the queue.** An event moves through `pending -> processing -> succeeded | failed`. Three tables hold everything:
+
+| Table | Purpose |
+|---|---|
+| `events` | The queue and state machine: status, attempt counter, next run time, lease |
+| `processed_orders` | The business result. `event_id` is the primary key, so a second row is impossible |
+| `event_attempts` | History of every attempt: worker, start, finish, result, error |
+
+### The five mechanisms
+
+1. **Duplicate-safe ingestion.** The webhook is stored with a single `INSERT ... ON CONFLICT (event_id)`. The primary key makes simultaneous deliveries line up one after another. The first payload always wins. A later delivery with a different payload is only counted in `conflicting_deliveries`. The API answers `202` only after the commit.
+
+2. **One worker per event.** Workers claim work with `SELECT ... FOR UPDATE SKIP LOCKED`. If another worker already holds the row, it is skipped instead of waited for, so two workers can never take the same event.
+
+3. **Leases and heartbeats.** A claimed event gets a time-limited lease. While the worker is busy it renews the lease on a timer, so a slow job is not stolen from a healthy worker. If the worker dies, renewals stop, the lease runs out, and any other worker picks the event up.
+
+4. **Atomic completion with a fencing check.** To finish, a worker runs one transaction that:
+   - updates the event to `succeeded` only if it still owns it (matching worker id and attempt number),
+   - inserts the `processed_orders` row (`ON CONFLICT DO NOTHING`),
+   - closes the attempt record.
+
+   Because these happen together, there is no state where the work is recorded but the event is not marked complete. A worker that stalled and lost its lease fails the ownership check, so its late write does nothing.
+
+5. **Retries with backoff.** A failed attempt goes back to `pending` with a delay (`1s x 2^(n-1)`, capped at 30s, plus or minus 20% jitter). After `MAX_ATTEMPTS` the event is marked `failed`. A manual retry (`POST /events/:id/retry`) gives a fresh budget by moving a baseline marker, while the attempt counter keeps increasing, so the history stays truthful.
+
+All lease and retry times use Postgres' `now()`, so clock differences between containers do not matter.
+
+## API
+
+| Endpoint | Description |
+|---|---|
+| `POST /webhooks` | Ingest an event. Returns `202` for new and duplicate deliveries, `400` for malformed bodies |
+| `GET /events` | List events (latest first) |
+| `GET /events/:id` | One event with its full attempt history |
+| `POST /events/:id/retry` | Retry a permanently failed event (`404` unknown, `409` if not failed) |
+| `GET /stats` | Counts per state and the number of `processed_orders` rows |
+| `GET /health` | Liveness check |
+
+The processor honours `data.simulate`: `ok` (default), `fail_then_succeed:N`, `always_fail`, `slow:N` (N seconds).
+
+## Configuration
+
+Set in `docker-compose.yml`:
+
+| Variable | Compose value | Meaning |
+|---|---|---|
+| `MAX_ATTEMPTS` | 5 | Attempts per retry budget |
+| `LEASE_MS` | 10000 | How long an event stays locked without a heartbeat |
+| `HEARTBEAT_MS` | `LEASE_MS / 3` | Lease renewal interval |
+| `BACKOFF_BASE_MS` / `BACKOFF_MAX_MS` | 1000 / 30000 | Retry delay: start and cap |
+| `WORKER_CONCURRENCY` | 2 | Events processed in parallel inside one worker |
+| `POLL_MS` | 500 | How often an idle worker looks for work |
+
+## Tests
+
+16 integration tests, run against a real PostgreSQL because mocks cannot prove locking or transaction behaviour.
+
+| File | What it proves |
+|---|---|
+| `concurrency.spec.ts` | 50 simultaneous duplicates and 6 racing workers give 1 row. 100 events across 6 workers are each claimed exactly once. A slow event longer than the lease is not stolen from a live worker |
+| `recovery.spec.ts` | An abandoned event is recovered by another worker. A crash after the business row exists still leaves 1 row. A stalled worker that lost its lease cannot write. A crash on the last attempt ends in `failed`, not stuck in `processing` |
+| `retries.spec.ts` | Retry sequence, stop at the cap, `fail_then_succeed` above the cap, backoff timing, malformed `simulate` fails fast, manual retry keeps attempt numbers increasing |
+| `http.spec.ts` | `202` for new and duplicate deliveries, first payload kept, `400` and `404`/`409` cases |
+
+## Project layout
+
+```
+backend/
+  src/main.ts                 API entry point
+  src/worker.ts               worker entry point (no HTTP)
+  src/events/                 controller + repository (all the important SQL)
+  src/worker/                 claim loop, processor, failure simulation
+  src/db/                     schema and startup migration
+  test/                       integration tests
+frontend/                     Next.js ops dashboard (single page)
+scripts/demo.sh               reproducible demo scenarios
+docker-compose.yml
+```
+
+The core logic is in `backend/src/events/events.repository.ts` (`claim`, `heartbeat`, `complete`, `fail`).
+
+## Technology choices
+
+- **PostgreSQL as the queue, not Redis.** The business write and the "done" marker must commit together. With a separate broker that is not possible without extra machinery (outbox, reconciliation). Cost: polling and a throughput ceiling set by Postgres.
+- **Raw SQL with `pg`, no ORM.** The correctness lives in a few precise statements (`SKIP LOCKED`, fenced updates, `xmax = 0`). Plain SQL keeps them visible and reviewable.
+- **`zod`** for request validation, **NestJS** to share modules between the API and the headless worker, **jest + supertest** for tests.
+
+## Design decisions
+
+- **Crashed attempts count toward the retry budget** and are recorded as `abandoned`. This stops a poison event that keeps killing workers from looping forever, and keeps the history honest.
+- **`attempts` never resets.** A manual retry moves `attempt_base` instead, so attempt numbers stay unique and increasing.
+- **Duplicates are defined by `eventId`, not `orderId`.** Two different events for the same order would create two rows.
+- **An unknown `simulate` value fails permanently at once**, since retrying cannot fix it.
+- **Invalid webhooks return 400 and are not stored.** Anything well formed gets `202`.
 
 ## Known limitations
 
-* **No per-attempt execution timeout**: Heartbeats run on an interval in the same Node process as the handler. If a handler hangs without crashing the event loop (e.g., an unresolved promise), the worker will keep renewing the lease indefinitely.
-* **Non-transactional side effects can still duplicate**: Database writes are fenced, but if `Processor.handle` is extended to call an external HTTP service, a worker stalled in a GC pause or network partition past `LEASE_MS` could execute that external call while another worker reclaims the event. External calls must supply `eventId` as an idempotency key.
-* **Crashes spend retry budget**: When a worker dies mid-attempt, recovery marks that attempt `abandoned` and increments `attempts` on the next claim. Repeated infrastructure crashes can exhaust `MAX_ATTEMPTS` even if the payload is healthy.
-* **Polling-based dispatch and `OR` claim query**: Idle workers poll every `POLL_MS` (500 ms ±25% jitter) rather than using `LISTEN/NOTIFY`. Additionally, the `WHERE (status = 'pending' AND next_run_at <= now()) OR (status = 'processing' AND lease_expires_at < now())` predicate works well at moderate scale, but under a deep backlog it limits how cleanly Postgres can use a single partial index.
-* **Recovery delay**: An abandoned event waits up to `LEASE_MS` (10 s in Compose) plus one poll cycle before another worker reclaims it.
-* **Event-level, not order-level, deduplication**: Deduplication keys strictly on `eventId`. Two distinct `eventId`s referencing the same `orderId` will produce two `processed_orders` rows.
-* **Row-lock contention on hot duplicate keys**: Simultaneous bursts of the exact same `eventId` serialize on the `events` row lock during `ON CONFLICT DO UPDATE`. Correctness holds, but throughput for a single hot key is bounded by row-lock latency.
-* **Startup DDL instead of versioned migrations**: `migrate()` runs `CREATE TABLE IF NOT EXISTS` under an advisory lock (`727274`). That is convenient for bootstrapping but cannot evolve existing columns safely in production.
-* **Unauthenticated endpoints and polling UI**: There is no auth or rate limiting on the API or dashboard, and the Next.js page polls `/api/events?limit=300` and `/api/stats` every 2 seconds.
+These are the real gaps. I would rather list them than hide them.
 
-## Decisions where the brief was open
+- **A hung handler keeps its lease forever.** The heartbeat runs in the same process, so a handler that hangs without crashing is never reclaimed. There is no per-attempt timeout yet.
+- **Real external calls could run twice.** Database writes are protected by the fencing check, but if a worker freezes longer than the lease and later wakes up, a real HTTP call it was making could overlap with the new owner's. External calls need `eventId` as an idempotency key.
+- **Crashes use up retries.** Several worker crashes on one event can exhaust `MAX_ATTEMPTS` even if the event itself is fine.
+- **Recovery is not instant.** A crashed worker's event waits up to `LEASE_MS` (10s) plus one poll before another worker takes it.
+- **Polling, not push.** Idle workers poll every 500ms. The claim query combines two conditions with `OR`, which is fine at moderate volume but would need rework for a very large backlog.
+- **A flood of duplicates for one `eventId` is serialized** by the row lock. Still correct, just slower for that single key.
+- **Schema is created at startup**, not through versioned migrations.
+- **No authentication or rate limiting** on the API or dashboard. The dashboard polls every 2s and shows the latest 300 events.
+- A `docker stop` gives workers 10s to finish. Longer jobs are recovered through lease expiry, the same as a crash.
 
-* **Single-store Postgres queue**: Choosing Postgres over Redis/BullMQ trades raw queue throughput for transactional atomicity between `events`, `event_attempts`, and `processed_orders`, eliminating distributed-transaction edge cases.
-* **Monotonic `attempts` + `attempt_base` for manual retries**: Resetting `attempts = 0` on manual retry would erase auditability and break `event_attempts` uniqueness. Tracking `attempt_base` gives operators a fresh `MAX_ATTEMPTS` budget while preserving global attempt numbering.
-* **Counting abandoned runs against the budget**: Recording crashed attempts as `abandoned` in `event_attempts` and letting them count toward `MAX_ATTEMPTS` guarantees a poison-pill payload that crashes workers cannot loop forever.
-* **Exponential backoff with jitter (`1s * 2^(n-1)`, capped at `30s`, ±20%)**: Prevents thundering-herd retries when a downstream dependency recovers, while remaining configurable via environment variables.
-* **Fail-fast on invalid `simulate` values**: Unrecognized `data.simulate` strings raise `PermanentError` and mark the event `failed` immediately rather than burning retries on an unfixable payload.
-* **Configurable per-worker concurrency (`WORKER_CONCURRENCY=2`)**: Allows each worker container to process multiple I/O-bound events concurrently without multiplying database connection pools.
+## What I would do next
 
-## What I'd do next (in this order)
-
-1. **Add a hard per-attempt timeout** wired into the `AbortController` so a hung handler stops renewing its lease and yields to recovery.
-2. **Propagate `eventId` as an idempotency key** to any real downstream HTTP client to protect non-DB side effects.
-3. **Adopt versioned SQL migrations** (e.g., `node-pg-migrate` or `drizzle-kit`) before the schema needs `ALTER TABLE` changes.
-4. **Split the claim query or add `LISTEN/NOTIFY`**: Separate the expired-lease sweep from the hot `pending` index scan, and add `NOTIFY` wake-ups to cut idle polling overhead.
-5. **Add structured logging and metrics** (queue depth, oldest pending age, lease reclaims, terminal failure rate) with alerting on `failed` events.
-6. **Secure the surface area**: Add API authentication, rate limiting on `POST /webhooks`, and access control on the ops dashboard.
+1. **Per-attempt timeout** wired into the abort signal, so a hung handler stops renewing its lease. This closes the biggest gap.
+2. **Idempotency keys** (`eventId`) on any real downstream call.
+3. **Versioned migrations** (for example `node-pg-migrate`) before the schema ever changes.
+4. **Metrics and alerts**: queue depth, age of the oldest pending event, lease reclaims, permanent failures.
+5. **`LISTEN/NOTIFY` wake-ups** and archiving of old events, once load justifies it.
+6. **Authentication and rate limiting** on the API and dashboard.

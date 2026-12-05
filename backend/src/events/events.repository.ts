@@ -59,45 +59,72 @@ export class EventsRepository {
   // ───────────────────────── worker side ─────────────────────────
 
   /**
-   * Claim one runnable pending event. FOR UPDATE SKIP LOCKED guarantees that
+   * Claim one runnable event: either a due 'pending' event, or a 'processing' event whose
+   * lease expired (its worker crashed / stalled). FOR UPDATE SKIP LOCKED guarantees that
    * concurrent workers never claim the same row.
    */
   async claim(workerId: string): Promise<ClaimedEvent | null> {
     return this.tx(async (c) => {
-      const { rows } = await c.query(
-        `SELECT event_id
-           FROM events
-          WHERE status = 'pending' AND next_run_at <= now()
-          ORDER BY next_run_at ASC
-          LIMIT 1
-          FOR UPDATE SKIP LOCKED`,
-      );
-      if (rows.length === 0) return null;
-      const e = rows[0];
+      for (let i = 0; i < 25; i++) {
+        const { rows } = await c.query(
+          `SELECT event_id, status, attempts, attempt_base
+             FROM events
+            WHERE (status = 'pending'    AND next_run_at      <= now())
+               OR (status = 'processing' AND lease_expires_at <  now())
+            ORDER BY next_run_at ASC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED`,
+        );
+        if (rows.length === 0) return null;
+        const e = rows[0];
 
-      const upd = await c.query(
-        `UPDATE events
-            SET status = 'processing',
-                attempts = attempts + 1,
-                locked_by = $2,
-                lease_expires_at = now() + ($3::int * interval '1 millisecond'),
-                updated_at = now()
-          WHERE event_id = $1
-      RETURNING attempts, attempt_base, payload`,
-        [e.event_id, workerId, this.cfg.leaseMs],
-      );
-      const u = upd.rows[0];
-      await c.query(
-        `INSERT INTO event_attempts (event_id, attempt_number, worker_id) VALUES ($1, $2, $3)`,
-        [e.event_id, u.attempts, workerId],
-      );
-      return {
-        eventId: e.event_id,
-        orderId: String(u.payload?.data?.orderId),
-        attempt: u.attempts,
-        attemptInBudget: u.attempts - u.attempt_base,
-        payload: u.payload,
-      };
+        if (e.status === 'processing') {
+          // Crash recovery: close the dangling attempt record of the dead worker.
+          await c.query(
+            `UPDATE event_attempts
+                SET result = 'abandoned', finished_at = now(), error = $2
+              WHERE event_id = $1 AND result = 'running'`,
+            [e.event_id, 'Lease expired: worker presumed crashed'],
+          );
+          if (e.attempts - e.attempt_base >= this.cfg.maxAttempts) {
+            // The crashed attempt was the last one of the budget -> terminal state, not a stuck event.
+            await c.query(
+              `UPDATE events
+                  SET status = 'failed', locked_by = NULL, lease_expires_at = NULL,
+                      last_error = 'Worker lost (lease expired) and retry budget exhausted',
+                      completed_at = now(), updated_at = now()
+                WHERE event_id = $1`,
+              [e.event_id],
+            );
+            continue; // look for the next runnable event
+          }
+        }
+
+        const upd = await c.query(
+          `UPDATE events
+              SET status = 'processing',
+                  attempts = attempts + 1,
+                  locked_by = $2,
+                  lease_expires_at = now() + ($3::int * interval '1 millisecond'),
+                  updated_at = now()
+            WHERE event_id = $1
+        RETURNING attempts, attempt_base, payload`,
+          [e.event_id, workerId, this.cfg.leaseMs],
+        );
+        const u = upd.rows[0];
+        await c.query(
+          `INSERT INTO event_attempts (event_id, attempt_number, worker_id) VALUES ($1, $2, $3)`,
+          [e.event_id, u.attempts, workerId],
+        );
+        return {
+          eventId: e.event_id,
+          orderId: String(u.payload?.data?.orderId),
+          attempt: u.attempts,
+          attemptInBudget: u.attempts - u.attempt_base,
+          payload: u.payload,
+        };
+      }
+      return null;
     });
   }
 
@@ -114,7 +141,10 @@ export class EventsRepository {
 
   /**
    * Finish successfully. The ownership check (fencing on attempt number), the business
-   * write (processed_orders) and the state change happen in ONE transaction.
+   * write (processed_orders) and the state change happen in ONE transaction:
+   *  - a worker that lost its lease cannot write anything (check fails -> nothing happens);
+   *  - a crash can never leave "business action done but event not complete" behind;
+   *  - ON CONFLICT DO NOTHING keeps the table at one row even if a row already exists.
    */
   async complete(claim: ClaimedEvent, workerId: string): Promise<boolean> {
     return this.tx(async (c) => {

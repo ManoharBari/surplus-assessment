@@ -1,7 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { AppConfig, CONFIG } from '../config';
 import { ClaimedEvent, EventsRepository } from '../events/events.repository';
-import { parseSimulate, runSimulation } from './simulate';
+import { PermanentError, parseSimulate, runSimulation } from './simulate';
 
 @Injectable()
 export class Processor {
@@ -11,6 +11,11 @@ export class Processor {
     private readonly repo: EventsRepository,
     @Inject(CONFIG) private readonly cfg: AppConfig,
   ) {}
+
+  backoffMs(attemptInBudget: number): number {
+    const exp = Math.min(this.cfg.backoffMaxMs, this.cfg.backoffBaseMs * 2 ** (attemptInBudget - 1));
+    return Math.round(exp * (0.8 + Math.random() * 0.4)); // ±20% jitter
+  }
 
   /** Claim and fully process one event. Returns false when nothing was runnable. */
   async runOnce(workerId: string): Promise<boolean> {
@@ -43,11 +48,16 @@ export class Processor {
       const ok = await this.repo.complete(claim, workerId);
       this.log.log(ok ? `${tag}: succeeded` : `${tag}: lease lost before completion, result discarded`);
     } catch (err) {
+      const message = (err as Error).message ?? String(err);
       if (abort.signal.aborted) {
         this.log.warn(`${tag}: aborted, another worker owns this event now`);
         return;
       }
-      throw err;
+      const outcome = await this.repo.fail(claim, workerId, message, {
+        permanent: err instanceof PermanentError,
+        backoffMs: this.backoffMs(claim.attemptInBudget),
+      });
+      this.log.warn(`${tag}: failed (${message}) -> ${outcome}`);
     } finally {
       clearInterval(hb);
     }

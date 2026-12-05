@@ -12,6 +12,8 @@ export interface ClaimedEvent {
   payload: any;
 }
 
+export type FailOutcome = 'retry_scheduled' | 'permanently_failed' | 'lease_lost';
+
 @Injectable()
 export class EventsRepository {
   constructor(
@@ -137,6 +139,55 @@ export class EventsRepository {
       );
       return true;
     });
+  }
+
+  /** Record a failed attempt: schedule a retry with backoff, or fail permanently. */
+  async fail(
+    claim: ClaimedEvent,
+    workerId: string,
+    error: string,
+    opts: { permanent: boolean; backoffMs: number },
+  ): Promise<FailOutcome> {
+    return this.tx(async (c) => {
+      const upd = await c.query(
+        `UPDATE events
+            SET status = CASE WHEN $4::boolean OR attempts - attempt_base >= $5::int
+                              THEN 'failed' ELSE 'pending' END,
+                next_run_at = CASE WHEN $4::boolean OR attempts - attempt_base >= $5::int
+                                   THEN next_run_at
+                                   ELSE now() + ($6::int * interval '1 millisecond') END,
+                completed_at = CASE WHEN $4::boolean OR attempts - attempt_base >= $5::int
+                                    THEN now() ELSE NULL END,
+                last_error = $7, locked_by = NULL, lease_expires_at = NULL, updated_at = now()
+          WHERE event_id = $1 AND status = 'processing' AND locked_by = $2 AND attempts = $3
+      RETURNING status`,
+        [claim.eventId, workerId, claim.attempt, opts.permanent, this.cfg.maxAttempts,
+         Math.round(opts.backoffMs), error.slice(0, 2000)],
+      );
+      if (upd.rowCount !== 1) return 'lease_lost';
+      await c.query(
+        `UPDATE event_attempts SET result = 'failed', finished_at = now(), error = $3
+          WHERE event_id = $1 AND attempt_number = $2 AND result = 'running'`,
+        [claim.eventId, claim.attempt, error.slice(0, 2000)],
+      );
+      return upd.rows[0].status === 'failed' ? 'permanently_failed' : 'retry_scheduled';
+    });
+  }
+
+  // ───────────────────────── operator actions ─────────────────────────
+
+  /** Manual retry of a permanently failed event: fresh budget, attempt numbers keep increasing. */
+  async manualRetry(eventId: string): Promise<'retried' | 'not_found' | 'not_failed'> {
+    const r = await this.pool.query(
+      `UPDATE events
+          SET status = 'pending', attempt_base = attempts, next_run_at = now(),
+              completed_at = NULL, updated_at = now()
+        WHERE event_id = $1 AND status = 'failed'`,
+      [eventId],
+    );
+    if (r.rowCount === 1) return 'retried';
+    const exists = await this.pool.query('SELECT 1 FROM events WHERE event_id = $1', [eventId]);
+    return exists.rowCount ? 'not_failed' : 'not_found';
   }
 
   // ───────────────────────── read side ─────────────────────────

@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Body, Controller, Get, HttpCode,
+  BadRequestException, Body, ConflictException, Controller, Get, HttpCode,
   NotFoundException, Param, Post, Query,
 } from '@nestjs/common';
 import { z } from 'zod';
@@ -40,6 +40,15 @@ export class EventsController {
     const ev = await this.repo.get(id);
     if (!ev) throw new NotFoundException('Event not found');
     return ev;
+  }
+
+  @Post('events/:id/retry')
+  @HttpCode(202)
+  async retry(@Param('id') id: string) {
+    const r = await this.repo.manualRetry(id);
+    if (r === 'not_found') throw new NotFoundException('Event not found');
+    if (r === 'not_failed') throw new ConflictException('Only permanently failed events can be retried');
+    return { eventId: id, status: 'pending' };
   }
 
   @Get('stats')
